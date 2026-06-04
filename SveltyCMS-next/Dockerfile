@@ -1,11 +1,8 @@
-# =========================
-# Build Stage
-# =========================
-FROM oven/bun:1 AS builder
+FROM oven/bun:1
 
-# Install native build tools
 RUN apt-get update && apt-get install -y \
     python3 \
+    python3-setuptools \
     make \
     g++ \
     git \
@@ -13,22 +10,11 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-COPY package.json bun.lock* ./
+COPY package.json bun.lock ./
 
-RUN bun install
+RUN bun install --ignore-scripts
 
 COPY . .
-
-RUN bun run build
-
-# =========================
-# Runtime Stage
-# =========================
-FROM oven/bun:1
-
-WORKDIR /app
-
-COPY --from=builder /app .
 
 EXPOSE 4173
 
