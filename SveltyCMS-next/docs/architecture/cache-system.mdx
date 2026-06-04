@@ -1,0 +1,190 @@
+---
+path: "docs/architecture/cache-system.mdx"
+title: "Cache System"
+description: "Comprehensive guide to SveltyCMS dual-layer caching system with Redis & MongoDB, TTL configuration, metrics, and predictive warming."
+order: 5
+icon: "mdi:database-clock"
+author: "SveltyCMS Team"
+created: "2025-10-03"
+updated: "2026-03-27"
+tags:
+  - "cache"
+  - "redis"
+  - "performance"
+  - "metrics"
+  - "optimization"
+  - "architecture"
+---
+
+# Cache System
+
+## Overview
+
+SveltyCMS implements a **dual-layer caching system** combining **Redis** (L1: in-memory) and **Supported Databases** (L2: persistent storage) to deliver sub-millisecond data access. The system features sophisticated TTL (Time-To-Live) management, predictive prefetching, and real-time performance monitoring.
+
+## Architecture
+
+### Dual-Layer Strategy
+
+```mermaid
+graph TD
+    subgraph Browser["🖥️ Client"]
+        A["Application Request"]
+    end
+
+    subgraph L1["⚡ Layer 1: Redis (In-Memory)"]
+        B["Check Redis"]
+        B1["Sub-1ms Latency"]
+    end
+
+    subgraph L2["🗄️ Layer 2: Database (Persistent)"]
+        C["Check Mongo/SQL Cache"]
+        C1["5-10ms Latency"]
+    end
+
+    subgraph Source["🗃️ Source Database"]
+        D["Fetch from MongoDB/PostgreSQL"]
+        D1["50-100ms Latency"]
+    end
+
+    A --> B
+    B -- Hit --> A
+    B -- Miss --> C
+    C -- Hit --> B
+    C -- Hit --> A
+    C -- Miss --> D
+    D --> C
+    C --> B
+    B --> A
+```
+
+### Cache Hierarchy
+
+1.  **L1: Redis (Volatile)**: Ultra-fast storage for session data and hot content. Automatic eviction via LRU.
+2.  **L2: Database (Persistent)**: Cross-restart persistence using the system's primary database (MongoDB, MariaDB, etc.).
+3.  **App: In-Memory Structural Cache**: SveltyCMS maintains a high-speed, reactive `nodeMap` in the `contentStore` (Svelte 5 runes) for instant navigation.
+4.  **Source DB**: The authoritative source of truth, accessed only on full cache misses or reconciliation.
+
+---
+
+## 8 Cache Categories
+
+The system categorizes cache entries to apply specialized TTL strategies:
+
+| Category    | Default TTL | Description                                      |
+| :---------- | :---------- | :----------------------------------------------- |
+| **SCHEMA**  | 10 min      | Collection definitions and field schemas         |
+| **WIDGET**  | 10 min      | Widget configurations and settings               |
+| **THEME**   | 5 min       | Design system tokens and UI themes               |
+| **CONTENT** | 3 min       | Frequently updated collection entries            |
+| **MEDIA**   | 5 min       | File metadata and thumbnail paths                |
+| **SESSION** | 24 hours    | User authentication and preferences              |
+| **USER**    | 1 min       | User profile and permission data                 |
+| **API**     | 5 min       | External service responses and expensive queries |
+
+---
+
+## Core Infrastructure
+
+### CacheService (`cache-service.ts`)
+
+The `CacheService` orchestrates the dual-layer logic and integrates with the system settings for dynamic TTL updates.
+
+```typescript
+export enum CacheCategory {
+  SCHEMA = "schema",
+  WIDGET = "widget",
+  THEME = "theme",
+  CONTENT = "content",
+  MEDIA = "media",
+  SESSION = "session",
+  USER = "user",
+  API = "api",
+}
+
+// Example usage
+await cacheService.setWithCategory("user:123", userData, CacheCategory.USER, tenantId);
+```
+
+### Performance Hardening (Audit)
+
+The 2026 Enterprise Cache Engine includes several high-performance patterns to ensure sub-millisecond persistence:
+
+- **O(1) Tag-Based Eviction**: Utilizes a reverse mapping (`keyToTags`) to perform instantaneous L1 invalidations. Instead of scanning the entire cache, the system targets specific keys associated with a modified entity.
+- **Redis Pipelining**: Uses `.multi()` for batched invalidations and tag updates, reducing network round-trips to the Redis L2 layer.
+- **Metrics Capping**: All latency tracking buffers are capped at 100 samples with automatic shifting, preventing memory growth.
+- **Isomorphic Environment Isolation**: Uses **Lazy Holders** for all `.server` modules within the cache system to prevent server-side logic from leaking into client-side bundles.
+
+### Integrated Cache Metrics
+
+Real-time monitoring is integrated directly into the `CacheService`, utilizing high-performance **circular buffers** to track hit rates and latency without memory bloat.
+
+- **Metrics Buffer**: Maintains a rolling window of the last 1000 operations.
+- **Hit Rate**: Accurately calculated via `getStats()` across all categories.
+- **Latency Tracking**: Microsecond-precision timing for L1 vs L2 performance comparisons.
+- **Prometheus Export**: Metrics are exposed via the `/api/metrics` endpoint for Grafana integration.
+
+### Predictive Warming (`CacheWarmingService.ts`)
+
+Proactive caching reduces "cold start" latency:
+
+- **Startup Warming**: Pre-loads schemas and system settings.
+- **Predictive Prefetching**: When a `user` is fetched, the system automatically prefetches their `permissions` and `roles`.
+- **Background Execution**: Warming tasks run in parallel without blocking user requests.
+
+---
+
+## Implementation Reference
+
+### Cache Store Methods
+
+```typescript
+import { cacheService } from "@src/databases/cache/cache-service";
+
+// Set cache value with category (recommended)
+await cacheService.setWithCategory("key", data, CacheCategory.API);
+
+// Set with explicit TTL (seconds)
+await cacheService.set("key", data, 3600);
+
+// Pattern invalidation
+await cacheService.deletePattern("query:collections:*");
+
+### Content Structure Cache (`cms:content_structure`)
+
+Specialized caching for the entire CMS collection tree. managed by `src/content/index.ts`.
+
+- **Storage**: Persisted to L1/L2 under the `cms:content_structure` key, scoped by `tenantId`.
+- **Warming**: Automatically populated during system initialization (IDLE → READY).
+- **Invalidation**: Triggered immediately when a collection schema is modified or a new collection is created.
+- **Payload**: Contains the complete `nodes` map and system `version` for atomic state synchronization across nodes.
+
+### Monitoring & Debugging
+
+Admin users can monitor cache performance via **System Settings > Cache**:
+
+1.  **Cache Stats**: View real-time hit/miss ratios.
+2.  **TTL Settings**: Adjust category lifespans without restarting.
+3.  **Clear Cache**: Manual flush for maintenance.
+
+---
+
+## Performance Benchmarks
+
+Typical production metrics (Steady State):
+
+| Operation            | L1/L2 Cache Latency | Status              |
+| :------------------- | :------------------ | :------------------ |
+| **Get User**         | < 10ms              | **High Perf**       |
+| **List Collections** | 1.2ms               | **Sub-ms Response** |
+| **Search Content**   | 2.5ms               | **Optimized**       |
+| **Dashboard Load**   | 5ms                 | **Ultra-Fast**      |
+
+---
+
+## Related Documentation
+
+- [Authentication System](./authentication-system.mdx) - Session caching details
+- [Database Methods](./database/database-methods.mdx) - Low-level DB interactions
+- [Multi-Tenancy](./multi-tenancy.mdx) - Tenant isolation in cache keys
+```

@@ -1,0 +1,185 @@
+---
+path: "docs/tests/git-workflow.mdx"
+title: "Git Workflow & Automated Testing"
+description: "Complete guide to branching strategy, commit conventions, automated testing with Bun and Playwright, and semantic releases with GitHub Actions."
+order: 3
+icon: "mdi:git"
+author: "SveltyCMS Team"
+created: "2025-09-28"
+updated: "2026-03-27"
+tags:
+  - "git"
+  - "workflow"
+  - "testing"
+  - "ci-cd"
+  - "release"
+  - "development"
+---
+
+# Git Workflow & Local Quality Gate
+
+## Introduction
+
+SveltyCMS uses a comprehensive Git workflow with automated testing and semantic versioning to ensure code quality and streamline the release process. A mandatory **Local Quality Gate** is enforced via native Git hooks to ensure that only verified code reaches the repository.
+
+Our CI/CD and Local pipeline uses:
+
+- **Native Git Hooks**: Zero-dependency quality gate (`.githooks/pre-commit`).
+- **Dual Unit Test Suites**: Vitest (jsdom) for components + Bun (Native) for logic.
+- **Unified Formatting**: oxfmt-powered `bun run format` for lightning-fast cleanup.
+- **Bun Tests**: Fast unit & integration testing (~741 tests).
+- **Playwright**: Comprehensive E2E testing (~40 tests).
+- **Semantic Release**: Automated versioning on `main`.
+- **Standardized Network**: Always use `127.0.0.1` for local consistency.
+
+---
+
+## 🛡️ Mandatory Local Quality Gate
+
+Before any commit, SveltyCMS runs an automated chain of checks. To activate this locally, you **must** run:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+### 🛡️ High-Performance Quality Gate (`scripts/quality-gate.ts`)
+
+The pre-commit chain uses a **Parallel TypeScript Orchestrator** to run checks efficiently.
+
+The gate runs the full unit test suites (both Vitest and Bun Native) and the Production Build locally before every commit to ensure zero CI regressions. SQLite Integration Tests are also run locally on staged changes.
+
+Key features:
+
+- **Parallel Execution**: Linting, Type-Checking, and Testing run simultaneously.
+- **Full Test Suite & Build Verification**: Runs the complete unit test suites (Vitest & Bun Native) and the Production Build locally to prevent broken builds in CI.
+- **Local Integration Verification**: Automatically runs SQLite Integration Tests locally when relevant code changes are staged.
+- **Safe Staging Isolation**: The hook only re-stages files that were **already staged** before formatting/linting auto-fixes ran, respecting the developer's selective staging (e.g. `git commit -p`) instead of blindly staging everything.
+
+#### Local Pre-commit Steps:
+
+The hook orchestrates the following checks:
+
+1.  **Global Lint & Format**: Fast `oxfmt` + `oxlint` check.
+2.  **Full Unit Testing**: Runs Vitest (`bun run test:unit --run`) and Bun Native (`bun run test:unit:bun`) suites.
+3.  **Mandatory Codegen & Check**: `paraglide` compilation and type-checking via `svelte-check`.
+4.  **Build & Integration Check**: Verifies Production Build compiles and runs SQLite Integration Tests.
+
+---
+
+## Branching Strategy
+
+We have two primary, long-lived branches: `main` and `next`.
+
+### `main` Branch (Production)
+
+- **Purpose**: Production-ready, stable code. This branch represents the latest official release.
+- **Protection**: Protected branch requiring pull request reviews.
+- **Automated Actions**:
+  - ✅ Runs full Playwright + Bun test suite.
+  - ✅ Only releases if tests pass.
+  - ✅ Creates stable semantic version (e.g., `v1.3.0`).
+  - ✅ Generates changelog and release notes.
+
+### `next` Branch (Development)
+
+- **Purpose**: Development and staging. This is the primary branch for all new features.
+- **Automated Actions**:
+  - ✅ Runs full test suite on every push.
+  - ✅ Tests across multiple databases (MongoDB, PostgreSQL, MariaDB).
+  - ✅ No automatic releases (tests only).
+
+---
+
+## Commit Message Convention
+
+Our automated release process depends on a strict commit message format. We use the **Conventional Commits** specification.
+
+### Commit Message Model (Conventional Commits + TQA)
+
+We follow an enhanced **Conventional Commits** specification to maintain a clear Technical Ledger.
+
+**Format:**
+
+```
+<type>(<scope>): <subject> [TQA-Verified]
+```
+
+**Types:**
+
+- `tqa` - **Resilience & Integrity**: Adding chaos tests, state-machine audits, or GDPR verification.
+- `perf` - **Throughput & Latency**: Memory leak fixes, JIT optimizations, and benchmark improvements.
+- `feat` - **Feature**: New functionality.
+- `fix` - **Stability**: Bug fixes.
+- `refactor` - **Clean Code**: Internal restructuring without behavior changes.
+
+**Mandatory Scopes:**
+
+- `resilience`: For any changes to circuit breakers or failover logic.
+- `temporal`: For timezone/date normalization changes.
+- `concurrency`: For locking and atomic transaction changes.
+- `ledger`: For documentation and benchmark result updates.
+
+---
+
+## Automated Testing Architecture
+
+### 🧪 Bun Tests (Unit & Integration)
+
+- **Speed**: ⚡ Lightning fast (<10s for full dual-suite).
+- **Location**: `tests/unit/`
+- **Native**: `bun run test:unit:bun` (Logic & Utils)
+- **jsdom**: `bun run test:unit` (Components & DOM)
+
+### 🎭 Playwright Tests (E2E)
+
+- **Purpose**: Browser automation for critical user journeys.
+- **Standard**: Always point to `127.0.0.1:4173` via `TEST_MODE=true`.
+- **Location**: `tests/e2e/`
+
+---
+
+## Best Practices
+
+### Commit Workflow
+
+1.  **Stage changes**: `git add .`
+2.  **Commit**: `git commit -m "feat(auth): add OAuth2 support"`
+3.  **Wait for Quality Gate**: Let the pre-commit hook verify your changes.
+4.  **Push**: `git push origin feat/my-feature`
+
+### Local Verification
+
+If the pre-commit hook is taking too long or you want to run checks manually:
+
+```bash
+# Run the high-performance parallel quality gate
+bun run scripts/quality-gate.ts
+```
+
+> [!NOTE]
+> On Windows (PowerShell), always use `;` to chain commands. Avoid `&&` as it is not natively supported in PowerShell.
+
+---
+
+## Troubleshooting
+
+### "Permission Denied" on Git Hook
+
+If you are on Linux/macOS and the hook fails to execute:
+
+```bash
+chmod +x .githooks/pre-commit
+```
+
+### "Database connection failed" in Tests
+
+Ensure you are using `127.0.0.1` in your `config/private.test.ts` and that the test database is accessible.
+
+---
+
+## Related Documentation
+
+- [Test Status Report](/docs/tests/test-status)
+- [API Testing](/docs/tests/api-testing)
+- [Black-Box Testing Architecture](/docs/tests/black-box-testing)
+- [Testing Strategy](/docs/tests/testing-strategy)

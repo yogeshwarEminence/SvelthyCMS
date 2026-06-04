@@ -1,0 +1,616 @@
+/**
+ * @file src/utils/media/media-service.server.ts
+ * @description Standard media service for SveltyCMS.
+ *
+ * Features:
+ * - Media deduplication via hash
+ * - URL enrichment with tenant prefixes
+ * - Transformation & Manipulation (Sharp)
+ * - Batch processing
+ */
+
+import { error } from "@sveltejs/kit";
+import { logger } from "@src/utils/logger";
+import type {
+  IDBAdapter,
+  DatabaseId,
+  DatabaseResult,
+  MediaItem as DbMediaItem,
+} from "@src/databases/db-interface";
+import type { MediaItem } from "./media-models";
+import { getUrl } from "./cloud-storage";
+import { validateEgressUrl, safeFetch } from "@src/utils/http/egress-guard";
+
+const ALLOWED_MIME_PREFIXES = [
+  "image/",
+  "video/",
+  "audio/",
+  "application/pdf",
+  "text/plain",
+  "text/csv",
+  "application/zip",
+];
+
+function validateMime(mimeType: string, filename: string) {
+  if (!mimeType) throw new Error("Missing MIME type");
+  if (!ALLOWED_MIME_PREFIXES.some((p) => mimeType.startsWith(p))) {
+    const ext = filename.split(".").pop()?.toLowerCase();
+    if (ext && ["svg", "html", "js", "wasm"].includes(ext)) throw new Error("Blocked: ." + ext);
+    throw new Error("MIME not allowed: " + mimeType);
+  }
+}
+
+export class MediaService {
+  private readonly db: IDBAdapter;
+  private static hookRegistered = false;
+
+  constructor(db: IDBAdapter) {
+    this.db = db;
+    if (!this.db) {
+      throw error(500, "Database adapter not available");
+    }
+
+    // 🚀  Register automatic cleanup hook
+    if (!MediaService.hookRegistered && this.db.registerHook) {
+      MediaService.hookRegistered = true;
+      this.db.registerHook({
+        id: "media-cleanup",
+        type: "before",
+        action: "delete",
+        handler: async (collection: string, query: any) => {
+          if (
+            collection === "media_items" ||
+            collection === "mediaItems" ||
+            collection === "media"
+          ) {
+            const id = query?._id;
+            if (id) {
+              try {
+                await this.deleteMedia(id.toString(), (query as any)?.tenantId);
+              } catch (e) {
+                logger.error(`[Hooks] Media cleanup failed:`, e);
+              }
+            }
+          }
+        },
+      });
+    }
+  }
+
+  public get files() {
+    return this.db.media.files;
+  }
+
+  /**
+   * 🚀 AGNOSTIC CORE: Saves a media item to the database and physical storage.
+   */
+  public async saveMedia(
+    file:
+      | File
+      | {
+          name: string;
+          type: string;
+          size: number;
+          stream: () => ReadableStream;
+          arrayBuffer?: () => Promise<ArrayBuffer>;
+        },
+    _userId: string,
+    _access: "public" | "private" = "public",
+    tenantId?: DatabaseId | null,
+    _basePath?: string,
+    _watermarkOptions?: any,
+    _userContext?: any,
+    _skipResizing?: boolean,
+  ): Promise<DatabaseResult<MediaItem>> {
+    try {
+      validateMime(file.type, file.name);
+      const { hashFileContent } = await import("./media-processing.server");
+
+      // For large files, we use the stream to avoid OOM
+      if (file.size < 5 * 1024 * 1024 && typeof file.arrayBuffer === "function") {
+        // Small file: Buffer is fine and faster for small items
+        const buffer = Buffer.from(await file.arrayBuffer());
+        const hash = await hashFileContent(buffer);
+
+        // 1. Check for existing file by hash (Deduplication)
+        const existing = await this.files.getByHash(hash, tenantId ?? undefined);
+        if (existing.success && existing.data) {
+          return {
+            success: true,
+            data: this.enrichMediaWithUrl(existing.data as any) as unknown as MediaItem,
+          };
+        }
+        return (await this.files.upload(
+          {
+            filename: file.name,
+            originalFilename: file.name,
+            mimeType: file.type,
+            size: file.size,
+            hash,
+            path: `global/${hash}`, // Default path, will be updated by adapter if needed
+            createdBy: _userId,
+            updatedBy: _userId,
+            metadata: {},
+            thumbnails: {},
+            access: _access,
+            tenantId: tenantId ?? undefined,
+            stream: typeof file.stream === "function" ? file.stream.bind(file) : undefined,
+            arrayBuffer:
+              typeof file.arrayBuffer === "function" ? file.arrayBuffer.bind(file) : undefined,
+          } as any,
+          tenantId ?? undefined,
+        )) as any;
+      } else {
+        // Large file: Stream it!
+        // We tee the stream: one for hashing, one for uploading
+        const { hashStream } = await import("./media-processing.server");
+        const stream = file.stream();
+        const [s1, s2] = stream.tee();
+
+        // Start hashing in parallel
+        const hashPromise = hashStream(s1);
+
+        // We need the hash for deduplication, so we have to wait for it
+        // OR we upload to a temp name and then rename.
+        // For Performance Tweaks, let's assume we want to avoid double-upload.
+        const hash = await hashPromise;
+
+        const existing = await this.files.getByHash(hash, tenantId ?? undefined);
+        if (existing.success && existing.data) {
+          return {
+            success: true,
+            data: this.enrichMediaWithUrl(existing.data as any) as unknown as MediaItem,
+          };
+        }
+
+        return (await this.files.upload(
+          {
+            filename: file.name,
+            originalFilename: file.name,
+            mimeType: file.type,
+            size: file.size,
+            hash,
+            path: `global/${hash}`,
+            createdBy: _userId,
+            updatedBy: _userId,
+            metadata: {},
+            thumbnails: {},
+            access: _access,
+            tenantId: tenantId ?? undefined,
+            stream: () => s2,
+          } as any,
+          tenantId ?? undefined,
+        )) as any;
+      }
+    } catch (err: any) {
+      return { success: false, message: err.message, error: err };
+    }
+  }
+
+  /**
+   * Enriches a media item with a full URL including optional tenant prefix.
+   */
+  public enrichMediaWithUrl(item: any, prefix?: string): any {
+    if (!item) return item;
+
+    const p = item.path || item.url;
+    if (p && !p.startsWith("http")) {
+      item.url = getUrl(p, prefix);
+    }
+
+    // Process thumbnails
+    if (item.thumbnails) {
+      for (const key in item.thumbnails) {
+        const thumb = item.thumbnails[key];
+        if (thumb && (thumb.path || thumb.url)) {
+          thumb.url = getUrl(thumb.path || thumb.url, prefix);
+        }
+      }
+    }
+
+    // Process versions from metadata
+    if (item.metadata && item.metadata.versions) {
+      item.versions = item.metadata.versions.map((v: any) => {
+        const enriched = { ...v };
+        if (enriched.path && (!enriched.url || !enriched.url.startsWith("http"))) {
+          enriched.url = getUrl(enriched.path, prefix);
+        }
+        return enriched;
+      });
+    } else {
+      item.versions = [];
+    }
+
+    return item;
+  }
+
+  public async saveRemoteMedia(
+    url: string,
+    userId: string,
+    access: string,
+    tenantId?: DatabaseId | null,
+  ): Promise<DatabaseResult<MediaItem>> {
+    try {
+      validateEgressUrl(url, { allowHttp: process.env.NODE_ENV === "development" });
+      const resp = await safeFetch(url, { timeoutMs: 30000, maxSizeBytes: 100 * 1024 * 1024 });
+      if (!resp.success || !resp.body || (resp.status && resp.status >= 400))
+        throw new Error(`Failed to fetch remote media: ${resp.error || resp.status}`);
+      const blob = new Blob([resp.body], { type: "application/octet-stream" });
+      const name = url.split("/").pop() || "remote-file";
+      const file = new File([blob], name, { type: blob.type });
+
+      return await this.saveMedia(file, userId, access as any, tenantId);
+    } catch (err: any) {
+      return { success: false, message: err.message, error: err };
+    }
+  }
+
+  public async updateMedia(
+    mediaId: string,
+    data: any,
+    tenantId?: DatabaseId | null,
+  ): Promise<void> {
+    const res = await this.db.crud.update("media", mediaId as DatabaseId, data, {
+      tenantId: tenantId ?? undefined,
+    });
+    if (!res.success) throw new Error(res.message);
+  }
+
+  public async deleteMedia(fileId: string, tenantId?: DatabaseId | null): Promise<void> {
+    const res = await this.files.delete(fileId as DatabaseId, tenantId ?? undefined);
+    if (!res.success) throw new Error(res.message);
+  }
+
+  public async manipulateMedia(
+    id: string,
+    _manipulations: any,
+    _userId: string,
+    tenantId?: DatabaseId | null,
+  ): Promise<MediaItem> {
+    const res = await this.db.crud.findOne<DbMediaItem>(
+      "media",
+      { _id: id as DatabaseId },
+      { tenantId: tenantId ?? undefined },
+    );
+    if (!res.success || !res.data) throw new Error("Media not found");
+    return res.data as unknown as MediaItem;
+  }
+
+  public async batchProcessImages(
+    ids: string[],
+    config: any,
+    userId: string,
+    tenantId?: DatabaseId | null,
+  ): Promise<MediaItem[]> {
+    const results: MediaItem[] = [];
+    for (const id of ids) {
+      try {
+        const res = await this.manipulateMedia(id, config, userId, tenantId);
+        results.push(res);
+      } catch (err) {
+        logger.error(`Batch processing failed for ${id}:`, err);
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Determine media category from MIME type.
+   */
+  public getMediaType(mime: string): "image" | "video" | "audio" | "document" {
+    if (!mime) return "document";
+    if (mime.startsWith("image/")) return "image";
+    if (mime.startsWith("video/")) return "video";
+    if (mime.startsWith("audio/")) return "audio";
+    return "document";
+  }
+
+  /**
+   * Scans all collection schemas and returns all database entries referencing a specific mediaId.
+   */
+  public async getMediaReferences(mediaId: string, tenantId?: DatabaseId | null): Promise<any[]> {
+    try {
+      const { scanCompiledCollections } = await import("@src/content/content-service.server");
+      const schemas = await scanCompiledCollections();
+      const references: any[] = [];
+
+      // Get the media item first to check by path/filename as well
+      const mediaRes = await this.db.crud.findOne<DbMediaItem>(
+        "media",
+        { _id: mediaId as DatabaseId },
+        { tenantId: tenantId ?? undefined },
+      );
+      const mediaPath = mediaRes.success && mediaRes.data ? mediaRes.data.path : "";
+
+      for (const schema of schemas) {
+        const collectionName = `collection_${schema._id}`;
+
+        // Fetch all entries in the collection
+        const res = await this.db.crud.findMany(
+          collectionName,
+          {},
+          { tenantId: tenantId ?? undefined },
+        );
+
+        if (res.success && Array.isArray(res.data)) {
+          for (const entry of res.data) {
+            const entryAny = entry as any;
+            // Scan all fields in this entry
+            for (const key of Object.keys(entryAny)) {
+              if (
+                key === "_id" ||
+                key === "createdAt" ||
+                key === "updatedAt" ||
+                key === "tenantId"
+              ) {
+                continue;
+              }
+              const val = entryAny[key];
+
+              // Direct match or embedded match
+              const referenced = this.isMediaReferencedInValue(val, mediaId, mediaPath);
+              if (referenced) {
+                // Find a friendly name/title for the entry if possible
+                const entryName =
+                  entryAny.name || entryAny.title || entryAny.slug || entryAny._id || "Untitled";
+                references.push({
+                  collectionId: schema._id,
+                  collectionName: schema.name || schema._id,
+                  entryId: entryAny._id,
+                  entryName,
+                  fieldName: key,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      return references;
+    } catch (err: any) {
+      logger.error(`[MediaService] Error scanning usage references:`, err);
+      return [];
+    }
+  }
+
+  private isMediaReferencedInValue(val: any, mediaId: string, path: string): boolean {
+    if (val === mediaId || (path && val === path)) {
+      return true;
+    }
+    if (Array.isArray(val)) {
+      return val.some((item) => this.isMediaReferencedInValue(item, mediaId, path));
+    }
+    if (val && typeof val === "object") {
+      if (
+        val._id === mediaId ||
+        val.id === mediaId ||
+        (path && (val.path === path || val.url === path))
+      ) {
+        return true;
+      }
+      return Object.values(val).some((item) => this.isMediaReferencedInValue(item, mediaId, path));
+    }
+    if (typeof val === "string") {
+      return val.includes(mediaId) || !!(path && val.includes(path));
+    }
+    return false;
+  }
+
+  /**
+   * Uploads a new version of an existing file.
+   * Keeps the same mediaId, stores the old file parameters in versions history,
+   * uploads the new file to physical storage, and updates the active DB record.
+   */
+  public async uploadNewVersion(
+    mediaId: string,
+    file:
+      | File
+      | {
+          name: string;
+          type: string;
+          size: number;
+          stream: () => ReadableStream;
+          arrayBuffer?: () => Promise<ArrayBuffer>;
+        },
+    userId: string,
+    tenantId?: DatabaseId | null,
+  ): Promise<DatabaseResult<MediaItem>> {
+    try {
+      // 1. Get the existing media record
+      const res = await this.db.crud.findOne<DbMediaItem>(
+        "media",
+        { _id: mediaId as DatabaseId },
+        { tenantId: tenantId ?? undefined },
+      );
+      if (!res.success || !res.data) {
+        throw new Error("Original media item not found");
+      }
+      const existing = res.data as any;
+
+      // 2. Upload the new file to storage
+      // To bypass hash deduplication returning the existing record, we can temporarily save
+      // the file under a new hash/path.
+      const { hashFileContent } = await import("./media-processing.server");
+      let hash = "";
+      if (file.size < 5 * 1024 * 1024 && typeof file.arrayBuffer === "function") {
+        const buffer = Buffer.from(await file.arrayBuffer());
+        hash = await hashFileContent(buffer);
+      } else {
+        const { hashStream } = await import("./media-processing.server");
+        const [s1] = file.stream().tee();
+        hash = await hashStream(s1);
+      }
+
+      // Check if hash is exactly the same as current: if so, no-op or proceed.
+      const uploadRes = await this.files.upload(
+        {
+          filename: file.name,
+          originalFilename: file.name,
+          mimeType: file.type,
+          size: file.size,
+          hash,
+          path: `global/${hash}`,
+          createdBy: userId,
+          updatedBy: userId,
+          metadata: {},
+          thumbnails: {},
+          access: existing.access || "public",
+          tenantId: tenantId ?? undefined,
+          stream: typeof file.stream === "function" ? file.stream.bind(file) : undefined,
+          arrayBuffer:
+            typeof file.arrayBuffer === "function" ? file.arrayBuffer.bind(file) : undefined,
+        } as any,
+        tenantId ?? undefined,
+      );
+
+      if (!uploadRes.success || !uploadRes.data) {
+        const errMsg =
+          !uploadRes.success && uploadRes.error
+            ? String(uploadRes.error.message || uploadRes.error)
+            : "Failed to upload new version file";
+        throw new Error(errMsg);
+      }
+      const uploadedFile = uploadRes.data as any;
+
+      // 3. Create version record from the OLD properties
+      const versions = existing.metadata?.versions || [];
+      const newVersionNum = versions.length + 1;
+      const oldVersionEntry = {
+        version: newVersionNum,
+        url: existing.url,
+        path: existing.path,
+        hash: existing.hash,
+        size: existing.size,
+        filename: existing.filename,
+        mimeType: existing.mimeType,
+        createdAt: existing.updatedAt || existing.createdAt || new Date().toISOString(),
+        createdBy: existing.updatedBy || existing.createdBy || userId,
+        action: "replace",
+      };
+
+      // Push old version to the history array
+      const updatedVersions = [...versions, oldVersionEntry];
+
+      // 4. Update the existing database record with the new file properties
+      const updatedMetadata = {
+        ...existing.metadata,
+        versions: updatedVersions,
+      };
+
+      const updateData = {
+        filename: file.name,
+        originalFilename: file.name,
+        mimeType: file.type,
+        size: file.size,
+        hash: uploadedFile.hash,
+        path: uploadedFile.path,
+        thumbnails: uploadedFile.thumbnails || {},
+        metadata: updatedMetadata,
+        updatedBy: userId,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await this.updateMedia(mediaId, updateData, tenantId);
+
+      // Return the updated media item enriched
+      const finalRes = await this.db.crud.findOne<DbMediaItem>(
+        "media",
+        { _id: mediaId as DatabaseId },
+        { tenantId: tenantId ?? undefined },
+      );
+      if (finalRes.success && finalRes.data) {
+        return {
+          success: true,
+          data: this.enrichMediaWithUrl(finalRes.data as any) as unknown as MediaItem,
+        };
+      }
+      throw new Error("Failed to retrieve updated media item");
+    } catch (err: any) {
+      logger.error(`[MediaService] Error uploading new version:`, err);
+      return { success: false, message: err.message, error: err };
+    }
+  }
+
+  /**
+   * Restores an existing file version to be the active one.
+   * Creates a new version entry for the currently active state, and updates
+   * the active properties with the restored version properties.
+   */
+  public async restoreVersion(
+    mediaId: string,
+    versionNumber: number,
+    userId: string,
+    tenantId?: DatabaseId | null,
+  ): Promise<DatabaseResult<MediaItem>> {
+    try {
+      // 1. Get the media item
+      const res = await this.db.crud.findOne<DbMediaItem>(
+        "media",
+        { _id: mediaId as DatabaseId },
+        { tenantId: tenantId ?? undefined },
+      );
+      if (!res.success || !res.data) {
+        throw new Error("Media item not found");
+      }
+      const existing = res.data as any;
+
+      const versions = existing.metadata?.versions || [];
+      const targetVersion = versions.find((v: any) => v.version === versionNumber);
+      if (!targetVersion) {
+        throw new Error(`Version ${versionNumber} not found`);
+      }
+
+      // 2. Create a version entry from the CURRENT active state
+      const currentVersionNum = versions.length + 1;
+      const currentVersionEntry = {
+        version: currentVersionNum,
+        url: existing.url,
+        path: existing.path,
+        hash: existing.hash,
+        size: existing.size,
+        filename: existing.filename,
+        mimeType: existing.mimeType,
+        createdAt: existing.updatedAt || existing.createdAt || new Date().toISOString(),
+        createdBy: existing.updatedBy || existing.createdBy || userId,
+        action: "restore",
+      };
+
+      // 3. Update the active record to point back to the restored version
+      const updatedVersions = [...versions, currentVersionEntry];
+      const updatedMetadata = {
+        ...existing.metadata,
+        versions: updatedVersions,
+      };
+
+      const updateData = {
+        filename: targetVersion.filename || existing.filename,
+        originalFilename: targetVersion.filename || existing.filename,
+        mimeType: targetVersion.mimeType || existing.mimeType,
+        size: targetVersion.size || existing.size,
+        hash: targetVersion.hash,
+        path: targetVersion.path,
+        metadata: updatedMetadata,
+        updatedBy: userId,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await this.updateMedia(mediaId, updateData, tenantId);
+
+      const finalRes = await this.db.crud.findOne<DbMediaItem>(
+        "media",
+        { _id: mediaId as DatabaseId },
+        { tenantId: tenantId ?? undefined },
+      );
+      if (finalRes.success && finalRes.data) {
+        return {
+          success: true,
+          data: this.enrichMediaWithUrl(finalRes.data as any) as unknown as MediaItem,
+        };
+      }
+      throw new Error("Failed to retrieve restored media item");
+    } catch (err: any) {
+      logger.error(`[MediaService] Error restoring version:`, err);
+      return { success: false, message: err.message, error: err };
+    }
+  }
+}

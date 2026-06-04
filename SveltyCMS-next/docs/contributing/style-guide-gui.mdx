@@ -1,0 +1,504 @@
+---
+path: "docs/contributing/style-guide-gui.mdx"
+title: "GUI Styling & UX Guide"
+description: "The official style guide for SveltyCMS native components, ensuring a consistent, accessible, and high-quality user experience."
+order: 3
+icon: "mdi:palette"
+author: "SveltyCMS Team"
+created: "2025-11-04"
+updated: "2026-06-03"
+tags:
+  - "style-guide"
+  - "gui"
+  - "ux"
+  - "tailwind"
+  - "contributing"
+  - "wcag3"
+  - "admin-theme"
+---
+
+# GUI Styling & UX Guide
+
+This document is the single source of truth for all GUI, styling, and UX patterns within SveltyCMS. Adhering to this guide is mandatory for all contributions to ensure a cohesive, accessible, and performant user interface.
+
+## 🏗️ Foundation: Native Components + Tailwind + Theme System
+
+Our UI is built on a robust and flexible foundation:
+
+- **`src/components/ui/`**: 37+ reusable, WCAG 3.0-ready Svelte 5 primitives. **Always prefer these.**
+- **Tailwind CSS v4** with CSS-first configuration (`@import "tailwindcss"` in `app.css`).
+- **Admin Theme System**: Full support for color + structural theming inspired by Drupal Gin (see `admin-theme-plan.mdx`).
+
+**Key Rules**:
+
+- Use suffix `!` for important utilities (`py-0!`, `px-1!`).
+- Prefer RTL logical properties (`ps-`, `pe-`, `start-`, `end-`).
+- Never use hardcoded colors — always use presets or CSS variables.
+- **No `tailwind.config.js`**: CSS-based config only (`@import "tailwindcss"` in `app.css`).
+- **No `@apply`** except for base layer component abstractions; write utility classes inline.
+- **Design Tokens**: Pure Tailwind v4 `@theme` block provides all semantic palettes (`primary`, `secondary`, `tertiary`, `surface`, `error`, `warning`, `success`). Preset classes (`preset-filled-*`, `preset-tonal-*`, `preset-outlined-*`) are defined as `@utility` classes.
+- **Base Classes**: `card`, `badge`, `btn`, `input`, `btn-icon` are defined as `@utility` classes in `app.css`.
+
+## 🎨 Core Principles
+
+### Use Semantic Theme Colors
+
+- **ALWAYS** use the preset classes defined in `app.css` (e.g., `preset-filled-primary-500`, `preset-tonal-success`, `preset-outlined-surface-500`).
+- **ALWAYS** use CSS custom properties for one-off colors (e.g., `var(--color-primary-500)`, `var(--color-error-500)`).
+- **NEVER** use hardcoded Tailwind colors (e.g., `text-red-500`, `bg-blue-500`).
+- **ALWAYS** follow the **Dynamic Accent Color Pair Policy** (configurable per theme):
+  - Default: **Tertiary (Blue)** in light mode and **Primary (Green)** in dark mode.
+  - Implement as: `text-tertiary-500 dark:text-primary-500` / `preset-filled-tertiary-500 dark:preset-filled-primary-500`.
+  - Can be overridden by admin themes via `AdminTheme` context.
+  - Hardcoding `primary-500` or `tertiary-500` without a dark-mode counterpart is prohibited.
+
+### Use Native UI Components + Theme Context
+
+- **ALWAYS** check `src/components/ui/` first before building any UI element. The library covers buttons, inputs, modals, drawers, popovers, tabs, tables, tree-views, and more.
+- **NEVER** re-implement a primitive that already exists as a native component. Extend via `$props()` and snippets instead.
+- All components must respect the active `AdminTheme` context (density, variant, radii, etc.) via `getContext(ADMIN_THEME_KEY)` from `theme-context.svelte.ts`.
+
+### Svelte 5 Runes Only
+
+All state management must use Svelte 5 Runes (`$state`, `$derived`, `$effect`, `$props`, `$bindable`). Svelte 4 legacy syntax (`export let`, `$:`, stores) is prohibited.
+
+### Dark Mode First
+
+All components must include `dark:` variants for every color, background, and border class. The UI must be perfectly usable in both modes.
+
+### WCAG 3.0 Accessibility
+
+- Proper semantic HTML (`<fieldset>`, `<legend>`, `<dialog>`, `<nav>`)
+- ARIA attributes (`aria-invalid`, `aria-describedby`, `aria-selected`, `aria-expanded`)
+- `role="alert"` on error messages, `role="status"` on live regions
+- Minimum 24px touch targets on interactive elements
+- `prefers-reduced-motion` support on all animations
+- All interactive elements must have accessible names (`aria-label` or associated `<label>`)
+
+### Performance
+
+Avoid expensive calculations. Use `$derived` and `$derived.by` for computed values. Use snippets (`{@render}`) for content customization instead of slot-based patterns.
+
+## 📦 Native Component Library Quick Reference
+
+Always import from `@components/ui/`. Key components:
+
+| Category        | Components                                                                                                                                                                   |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Actions**     | `Button`, `Dropdown`, `Tooltip`                                                                                                                                              |
+| **Forms**       | `Input`, `FloatingInput`, `Checkbox`, `RadioGroup` + `RadioItem`, `Select`, `Combobox`, `DatePicker`, `FileUpload`, `Rating`, `SegmentedControl`, `Slider`, `Tags`, `Toggle` |
+| **Layout**      | `Modal`, `Drawer`, `Popover`, `Portal`, `Card`                                                                                                                               |
+| **Navigation**  | `Breadcrumb`, `Stepper`, `Tabs` (compound), `TreeView`                                                                                                                       |
+| **Data**        | `Table` + `Table.Filter` + `Table.Pagination` + `Table.Status`                                                                                                               |
+| **Feedback**    | `Alert`, `Loader`, `Progress`, `Toast`                                                                                                                                       |
+| **Display**     | `Avatar`, `Badge`, `StatusBadge`                                                                                                                                             |
+| **Interactive** | `Accordion` + `AccordionItem`, `Collapsible`                                                                                                                                 |
+
+### Usage Pattern
+
+All native components follow the same Svelte 5 pattern:
+
+```svelte
+<script>
+  import Button from '@components/ui/button.svelte';
+  import Modal from '@components/ui/modal.svelte';
+  import Input from '@components/ui/input.svelte';
+
+  let open = $state(false);
+  let name = $state('');
+</script>
+
+<Button variant="primary" onclick={() => open = true}>Open Modal</Button>
+
+<Modal bind:open title="Edit Profile">
+  <Input bind:value={name} label="Name" />
+  {#snippet footer()}
+    <Button variant="primary" onclick={() => open = false}>Save</Button>
+  {/snippet}
+</Modal>
+```
+
+## Layout & Spacing
+
+### Widget Containers
+
+All form input widgets (Text, Relation, RichText, etc.) follow a standard layout.
+
+- **Wrapper**: `relative mb-4 w-full`
+- **Error Spacing**: Add `pb-6` to the wrapper if using Pattern 1 (Absolute) error messages. This provides space for error text without shifting layout.
+
+```svelte
+<div class="relative mb-4 w-full pb-6">
+  <Input bind:value={field} label="Title" error={fieldError} />
+</div>
+```
+
+## ⌨️ Form Inputs
+
+### Standard Inputs (Text, Select)
+
+Use native `Input`, `Select`, or `FloatingInput` components. They handle labels, error states, and ARIA automatically.
+
+```svelte
+<Input bind:value={title} label="Page Title" error={errors.title} required />
+<Select bind:value={status} label="Status" options={statusOptions} />
+<FloatingInput bind:value={email} label="Email" type="email" icon="mdi:email" />
+```
+
+### Complex Inputs (RichText, MediaUpload)
+
+For complex inputs that are their own self-contained "app," use a bordered container with surface colors:
+
+- **Container**: `relative w-full rounded-xl border border-surface-200 bg-surface-50 shadow-sm dark:border-surface-700 dark:bg-surface-900`
+- **Internal Structure**: Use `border-b border-surface-200 dark:border-surface-700` to separate toolbars and content areas.
+
+```svelte
+<div class="relative w-full rounded-xl border border-surface-200 bg-surface-50 shadow-sm dark:border-surface-700 dark:bg-surface-900">
+  <div class="toolbar flex flex-wrap border-b border-surface-200 dark:border-surface-700 p-2 gap-1">
+    <!-- toolbar buttons -->
+  </div>
+  <div class="editor-content p-4">
+    <!-- editor area -->
+  </div>
+</div>
+```
+
+## Validation & Error Handling
+
+Three distinct error patterns. Choose the correct one for your context.
+
+### Pattern 1: Absolute Error Text (Default)
+
+For most inputs. Error appears below without shifting layout. All native form components (`Input`, `Select`, `FloatingInput`, `Combobox`) handle this automatically via their `error` prop.
+
+- **When to Use**: Text, Select, Combobox, DatePicker, FileUpload.
+- **How**: Pass `error="message"` to the component. No manual positioning needed.
+
+```svelte
+<Input bind:value={title} label="Title" error="Title is required" />
+```
+
+### Pattern 2: Static Error Text
+
+For components where absolute positioning is awkward (radio groups, checkboxes).
+
+- **When to Use**: RadioGroup, Checkbox group.
+- **How**: Display error below the component group.
+
+```svelte
+<RadioGroup bind:value={plan} label="Select Plan">
+  <RadioItem value="free" label="Free" />
+  <RadioItem value="pro" label="Pro" />
+</RadioGroup>
+
+{#if errors.plan}
+  <p class="mt-2 text-xs text-error-500" role="alert">{errors.plan}</p>
+{/if}
+```
+
+### Pattern 3: Error Banner
+
+For complex, multi-part components where a single line is insufficient.
+
+- **When to Use**: Mega menu builder, complex list inputs.
+- **Classes**: `flex items-center gap-2 rounded-lg border border-error-200 bg-error-50 p-3 text-error-700 dark:border-error-800 dark:bg-error-900/20 dark:text-error-300`
+
+```svelte
+{#if errors.form}
+  <div class="flex items-center gap-2 rounded-lg border border-error-200 bg-error-50 p-3 text-error-700 dark:border-error-800 dark:bg-error-900/20 dark:text-error-300" role="alert">
+    <iconify-icon icon="mdi:alert-circle" width="16"></iconify-icon>
+    {errors.form}
+  </div>
+{/if}
+```
+
+## 🔘 Buttons & Actions
+
+Use the native `Button` component. It handles variants, sizes, loading state, and icons automatically.
+
+```svelte
+<!-- Primary action (Save, Submit) -->
+<Button variant="primary">Save</Button>
+
+<!-- Secondary action -->
+<Button variant="secondary">Cancel</Button>
+
+<!-- Tertiary/brand action -->
+<Button variant="tertiary">Add New</Button>
+
+<!-- Ghost action (toolbar buttons) -->
+<Button variant="ghost" leadingIcon="mdi:cog">Settings</Button>
+
+<!-- Destructive action -->
+<Button variant="error" leadingIcon="mdi:delete">Delete</Button>
+
+<!-- Outline action -->
+<Button variant="outline">Back</Button>
+
+<!-- With loading state -->
+<Button variant="primary" loading>Submitting...</Button>
+
+<!-- Icon-only -->
+<Button variant="ghost" leadingIcon="mdi:plus" aria-label="Add item" />
+```
+
+**Available variants**: `primary`, `secondary`, `tertiary`, `surface`, `success`, `warning`, `error`, `ghost`, `outline`
+**Available sizes**: `sm`, `md` (default), `lg`, `xl`
+
+## 🌫️ Overlays (Modals, Drawers, Popovers)
+
+Use native overlay components — they handle backdrop, blur, focus trapping, and accessibility automatically.
+
+### Modal
+
+```svelte
+<Modal bind:open title="Edit Settings" size="lg">
+  <!-- body content -->
+  {#snippet footer()}
+    <Button variant="primary" onclick={() => open = false}>Save</Button>
+    <Button variant="ghost" onclick={() => open = false}>Cancel</Button>
+  {/snippet}
+</Modal>
+```
+
+### Drawer
+
+```svelte
+<Drawer bind:open position="right" title="Details">
+  <!-- drawer content -->
+  {#snippet footer()}
+    <Button variant="primary">Confirm</Button>
+  {/snippet}
+</Drawer>
+```
+
+### Popover / Dropdown
+
+```svelte
+<Dropdown bind:value={selected} {options} position="bottom">
+  {#snippet trigger()}
+    <Button variant="outline" trailingIcon="mdi:chevron-down">
+      {selectedLabel || 'Select...'}
+    </Button>
+  {/snippet}
+</Dropdown>
+```
+
+## 💬 Feedback Components
+
+### Toast Notifications
+
+Use the toast store for transient notifications:
+
+```typescript
+import { toastStore } from "@src/stores/toast.svelte.ts";
+
+toastStore.success("Settings saved successfully");
+toastStore.error("Failed to save settings");
+toastStore.warning("Your session will expire soon");
+toastStore.info("New update available");
+```
+
+### Alerts
+
+For persistent in-page messages:
+
+```svelte
+<Alert variant="success" title="Success">Your changes have been saved.</Alert>
+<Alert variant="error" title="Error">Something went wrong. Please try again.</Alert>
+```
+
+### Progress & Loaders
+
+```svelte
+<Progress value={75} color="primary" />
+<Progress indeterminate color="success" />
+<Loader variant="card" />  <!-- Loading placeholder -->
+<Loader variant="text" lines={3} lastLineWidth="60%" />
+```
+
+## 🌙 Dark Mode & CMS Page Layout Standard
+
+Every class that sets a color, background, or border must have a `dark:` variant using theme colors. Our native components handle this automatically.
+
+When writing custom styles:
+
+- **Borders**: `border-surface-200 dark:border-surface-700`
+- **Backgrounds**: `bg-surface-50 dark:bg-surface-900`
+- **Text**: `text-surface-700 dark:text-surface-200`
+
+## 📄 CMS Page Layout Standard
+
+Every CMS configuration page MUST follow this structure, modeled after `/config/monitor`.
+
+### Page Shell (Outer Container — Theme-Aware)
+
+```svelte
+<div class="absolute inset-0 p-6 space-y-8 bg-surface-50/50 dark:bg-surface-950/50 overflow-y-auto admin-theme-container">
+```
+
+This provides the unified full-height scrollable container with theme-aware background. The `admin-theme-container` class ensures CSS variable tokens from the active `AdminTheme` are scoped correctly.
+
+### Page Header
+
+Every page header uses this exact pattern:
+
+```svelte
+<div class="flex items-center justify-between" in:fade>
+  <div>
+    <h1 class="text-3xl font-bold flex items-center gap-3">
+      <iconify-icon icon="mdi:icon-name" class="text-primary-500"></iconify-icon>
+      Page Title
+    </h1>
+    <p class="text-sm opacity-50 font-medium">Descriptive subtitle</p>
+  </div>
+  <!-- Optional: status badge, action button group -->
+</div>
+```
+
+**Rules**:
+
+- `<h1>` always uses `text-3xl font-bold flex items-center gap-3`
+- Always include a leading icon with `class="text-primary-500"`
+- Subtitle uses `text-sm opacity-50 font-medium`
+- Action buttons go in the right side of the flex container
+
+### Content Cards (Theme-Aware)
+
+All content sections use the unified card class with CSS variable support for border-radius:
+
+```svelte
+<div class="card p-6 border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900/50 backdrop-blur-md shadow-sm"
+     style="border-radius: var(--admin-radius-card, 0.75rem);">
+```
+
+**Rules**:
+
+- Always wrap content blocks in cards, never bare `<div>` sections
+- Use `space-y-4` or `space-y-6` inside cards for internal spacing
+- For tables inside cards, use `overflow-x-auto` wrapper
+- Always include `style="border-radius: var(--admin-radius-card, 0.75rem);"` to respect the active admin theme
+
+### Stats Grid (When Applicable)
+
+```svelte
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+  <!-- stat cards -->
+</div>
+```
+
+### Data Tables
+
+```svelte
+<div class="overflow-x-auto">
+  <table class="w-full text-sm">
+    <thead>
+      <tr class="border-b border-surface-200 dark:border-surface-700 text-left">
+        <th class="pb-2 font-bold opacity-50 uppercase text-xs">Column</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="border-b border-surface-100 dark:border-surface-800">
+        <td class="py-2 font-medium">Data</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+```
+
+### Status Badges
+
+```svelte
+<span class="badge text-[10px] preset-filled-success-500">Active</span>
+<span class="badge text-[10px] preset-tonal-primary-500">In Progress</span>
+```
+
+### Quick Action Links
+
+```svelte
+<a href="/config/target" class="btn btn-sm preset-tonal-surface-500 w-full justify-between">
+  <span>Label</span>
+  <iconify-icon icon="mdi:arrow-right"></iconify-icon>
+</a>
+```
+
+### Full Page Template
+
+```svelte
+<script lang="ts">
+  import { fade, fly } from "svelte/transition";
+  import { onMount } from "svelte";
+
+  let { data } = $props();
+  let isLoading = $state(true);
+  let items = $state([]);
+
+  onMount(async () => {
+    // fetch data
+    isLoading = false;
+  });
+</script>
+
+<div class="absolute inset-0 p-6 space-y-8 bg-surface-50/50 dark:bg-surface-950/50 overflow-y-auto">
+  <!-- Header -->
+  <div class="flex items-center justify-between" in:fade>
+    <div>
+      <h1 class="text-3xl font-bold flex items-center gap-3">
+        <iconify-icon icon="mdi:icon-name" class="text-primary-500"></iconify-icon>
+        Page Title
+      </h1>
+      <p class="text-sm opacity-50 font-medium">Page description</p>
+    </div>
+    <div class="flex items-center gap-2">
+      <button class="btn btn-sm preset-filled-primary-500" onclick={handleCreate}>
+        <iconify-icon icon="mdi:plus" class="mr-1"></iconify-icon>
+        Create New
+      </button>
+    </div>
+  </div>
+
+  <!-- Content Card -->
+  <div class="card p-6 border border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900/50 backdrop-blur-md shadow-sm"
+       style="border-radius: var(--admin-radius-card, 0.75rem);"
+       in:fly={{ y: 20, delay: 200 }}>
+    {#if isLoading}
+      <Loader variant="text" lines={3} />
+    {:else if items.length === 0}
+      <div class="py-12 text-center opacity-30 italic">
+        <iconify-icon icon="mdi:inbox-outline" width="48" class="mb-2"></iconify-icon>
+        <p>No items found.</p>
+      </div>
+    {:else}
+      <!-- Render items -->
+    {/if}
+  </div>
+</div>
+```
+
+### Anti-Patterns (DO NOT USE)
+
+- ❌ `container mx-auto p-4` — use `absolute inset-0 p-6`
+- ❌ `<PageTitle>` component — use inline header per the standard above
+- ❌ `h1 text-primary-500` — never hardcode colors on headings
+- ❌ Bare `<div>` content sections — always wrap in a card
+- ❌ `table-container` / `table-hover` classes — use the native table pattern
+- ❌ `$app/stores` (`$page`) — use `$app/state` (`page`)
+- ❌ `variant-ghost-surface` / `variant-filled-primary` — use `preset-*` classes or native `<Button>`
+
+---
+
+## ✅ Style Checklist
+
+Before submitting a PR:
+
+- [ ] **Theme Awareness**: Component respects `--admin-*` CSS variables and `AdminTheme` context (density, variant, radii). CSS variable fallbacks included (e.g., `var(--admin-radius-card, 0.75rem)`).
+- [ ] **Use Native Components**: Prefer `src/components/ui/` over building from scratch.
+- [ ] **Semantic Colors**: Use preset classes (`preset-filled-primary-500`) or CSS variables (`var(--color-primary-500)`). No hardcoded hex/Tailwind colors.
+- [ ] **Dynamic Accent Pairing**: Interactive accents use `tertiary-500` (light) / `primary-500` (dark), or are intentionally overridden by AdminTheme.
+- [ ] **Dark Mode**: All custom styles have `dark:` variants.
+- [ ] **Error Handling**: Correct error pattern used (Absolute via component `error` prop, Static, or Banner).
+- [ ] **WCAG 3.0**: `aria-label` on icon-only buttons, `role="alert"` on errors, `role="status"` on live regions, 24px touch targets.
+- [ ] **`prefers-reduced-motion`**: Any custom animation checks the media query.
+- [ ] **Svelte 5 Runes**: `$state`, `$derived`, `$props`, `$bindable` used. No Svelte 4 legacy syntax.
+- [ ] **Responsiveness**: Mobile-first, tested at 320px width.
+- [ ] **Tailwind v4 & RTL Conventions**: Use suffix exclamation marks (e.g., `py-0!`) and RTL logical properties (e.g., `ps-`, `pe-`).
