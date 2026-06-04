@@ -1,7 +1,15 @@
-# =====================================
-# Stage 1 - Build
-# =====================================
+# =========================
+# Build Stage
+# =========================
 FROM oven/bun:1 AS builder
+
+# Install native build tools
+RUN apt-get update && apt-get install -y \
+    python3 \
+    make \
+    g++ \
+    git \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -13,10 +21,10 @@ COPY . .
 
 RUN bun run build
 
-# =====================================
-# Stage 2 - Runtime
-# =====================================
-FROM node:24-slim
+# =========================
+# Runtime Stage
+# =========================
+FROM oven/bun:1
 
 WORKDIR /app
 
